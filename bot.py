@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ from aiogram.types import (
     Message,
 )
 from dotenv import load_dotenv
+
 import yt_dlp
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -25,9 +27,27 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 COOKIES_FILE = os.getenv("COOKIES_FILE", "")
 COOKIES_BROWSER = os.getenv("COOKIES_FROM_BROWSER", "")
+COOKIES_BASE64 = os.getenv("COOKIES_BASE64", "")
 
 DOWNLOAD_DIR = Path("downloads")
 DOWNLOAD_DIR.mkdir(exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# Decode COOKIES_BASE64 → /tmp/cookies.txt on startup (for Railway)
+# ---------------------------------------------------------------------------
+RUNTIME_COOKIES: str = ""
+
+if COOKIES_BASE64:
+    _cookies_path = Path("/tmp/cookies.txt")
+    try:
+        _cookies_path.write_bytes(base64.b64decode(COOKIES_BASE64))
+        RUNTIME_COOKIES = str(_cookies_path)
+        logging.info("Cookies decoded from COOKIES_BASE64 → %s", RUNTIME_COOKIES)
+    except Exception as _e:
+        logging.warning("Failed to decode COOKIES_BASE64: %s", _e)
+elif COOKIES_FILE and Path(COOKIES_FILE).exists():
+    RUNTIME_COOKIES = COOKIES_FILE
+    logging.info("Using cookies file: %s", RUNTIME_COOKIES)
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -44,7 +64,6 @@ INSTAGRAM_RE = re.compile(
 pending: dict[str, dict] = {}
 
 MAX_BYTES = 50 * 1024 * 1024  # 50 MB
-
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -74,20 +93,19 @@ def safe_filename(title: str, ext: str, max_len: int = 60) -> str:
 def clean_error(msg: str) -> str:
     msg = re.sub(r"^(ERROR:\s*)+", "", str(msg)).strip()
     if "Sign in to confirm" in msg:
-        return "YouTube is blocking the download. Try again in a moment."
+        return "❌ YouTube is blocking the download. Try again in a moment."
     if "Video unavailable" in msg:
-        return "This video is unavailable or private."
+        return "❌ This video is unavailable or private."
     if "empty media response" in msg or "login required" in msg.lower():
         return (
-            "Instagram requires you to be logged in to download this.\n\n"
+            "❌ Instagram requires you to be logged in to download this.\n\n"
             "Fix: export your Instagram cookies as <code>cookies.txt</code> "
             "and place it in the bot folder. Use the <b>Get cookies.txt LOCALLY</b> "
             "Chrome extension on instagram.com while logged in."
         )
     if "This content is not available" in msg:
-        return "This content requires a login. Private content is not supported."
+        return "❌ This content requires a login. Private content is not supported."
     return msg[:300]
-
 
 # ---------------------------------------------------------------------------
 # Keyboards
@@ -121,7 +139,6 @@ def kb_quality_mp4(url_key: str) -> InlineKeyboardMarkup:
     ]
     rows = [buttons[i:i+2] for i in range(0, len(buttons), 2)]
     return InlineKeyboardMarkup(inline_keyboard=rows)
-
 
 # ---------------------------------------------------------------------------
 # Handlers
@@ -178,15 +195,15 @@ async def handle_url(message: Message) -> None:
         return
 
     title = info.get("title") or info.get("description") or "Video"
-    title = title.splitlines()[0]  # Instagram descriptions can be multi-line
+    title = title.splitlines()[0]
     duration = fmt_duration(info.get("duration", 0))
+
     url_key = uuid.uuid4().hex[:10]
     pending[url_key] = {"url": url, "title": title, "platform": platform}
 
     if platform == "instagram":
-        icon = "📸"
         await status.edit_text(
-            f"{icon} <b>{title[:200]}</b>\n\nReady to download:",
+            f"📸 <b>{title[:200]}</b>\n\nReady to download:",
             reply_markup=kb_instagram(url_key),
             parse_mode="HTML",
         )
@@ -259,9 +276,10 @@ async def handle_download(callback: CallbackQuery) -> None:
         candidates = sorted(DOWNLOAD_DIR.glob(f"{url_key}.*"))
         if not candidates:
             raise RuntimeError("Downloaded file not found.")
-        file_path = candidates[0]
 
+        file_path = candidates[0]
         size_mb = file_path.stat().st_size / 1024 / 1024
+
         if file_path.stat().st_size > MAX_BYTES:
             await status.edit_text(
                 f"⚠️ File is <b>{size_mb:.1f} MB</b> — Telegram's limit is 50 MB.\n"
@@ -271,6 +289,7 @@ async def handle_download(callback: CallbackQuery) -> None:
             return
 
         await status.edit_text("📤 Uploading...")
+
         filename = safe_filename(session["title"], fmt)
         input_file = FSInputFile(file_path, filename=filename)
 
@@ -282,13 +301,12 @@ async def handle_download(callback: CallbackQuery) -> None:
         await status.delete()
 
     except yt_dlp.utils.DownloadError as exc:
-        await status.edit_text(f"❌ {clean_error(exc)}")
+        await status.edit_text(f"❌ {clean_error(exc)}", parse_mode="HTML")
     except Exception as exc:
-        await status.edit_text(f"❌ Something went wrong: {clean_error(exc)}")
+        await status.edit_text(f"❌ Something went wrong: {clean_error(exc)}", parse_mode="HTML")
     finally:
         if file_path and file_path.exists():
             file_path.unlink(missing_ok=True)
-
 
 # ---------------------------------------------------------------------------
 # yt-dlp helpers
@@ -299,12 +317,16 @@ def _base_opts(platform: str = "youtube") -> dict:
         "quiet": True,
         "no_warnings": True,
     }
+
     if platform == "youtube":
         opts["extractor_args"] = {"youtube": {"player_client": ["android", "web"]}}
-    if COOKIES_FILE and Path(COOKIES_FILE).exists():
-        opts["cookiefile"] = COOKIES_FILE
+
+    # Cookies priority: COOKIES_BASE64 (decoded to /tmp) > COOKIES_FILE > COOKIES_BROWSER
+    if RUNTIME_COOKIES:
+        opts["cookiefile"] = RUNTIME_COOKIES
     elif COOKIES_BROWSER:
         opts["cookiesfrombrowser"] = (COOKIES_BROWSER,)
+
     return opts
 
 
@@ -337,17 +359,18 @@ def _build_opts(fmt: str, quality: int, stem: Path, platform: str) -> dict:
             )
         else:
             fmt_str = "bestvideo[ext=mp4]+bestaudio/bestvideo+bestaudio/best"
+
         base.update({
             "format": fmt_str,
             "merge_output_format": "mp4",
         })
+
     return base
 
 
 def _yt_download(url: str, opts: dict) -> None:
     with yt_dlp.YoutubeDL(opts) as ydl:
         ydl.download([url])
-
 
 # ---------------------------------------------------------------------------
 # Entry point
@@ -356,7 +379,7 @@ def _yt_download(url: str, opts: dict) -> None:
 async def main() -> None:
     await bot.set_my_commands([
         BotCommand(command="start", description="Welcome message"),
-        BotCommand(command="help",  description="How to use this bot"),
+        BotCommand(command="help", description="How to use this bot"),
     ])
     me = await bot.get_me()
     logging.info("Bot @%s is running and ready to receive messages.", me.username)
